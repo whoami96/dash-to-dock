@@ -596,7 +596,7 @@ export const DockDash = GObject.registerClass({
     }
 
     _requireVisibility() {
-        const dock = Docking.DockManager.getDefault()?.getDockByMonitor(this.monitorIndex);
+        const dock = Docking.DockManager.getDefault()?.getDockByMonitor(this._monitorIndex);
         if (dock?._monitor?.inFullscreen && !Docking.DockManager.settings.autohideInFullscreen)
             return;
 

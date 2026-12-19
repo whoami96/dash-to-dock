@@ -823,6 +823,9 @@ const DockedDash = GObject.registerClass({
             return;
         }
 
+        if (Main.overview.visibleTarget)
+            return;
+
         // Respect autohide-in-fullscreen setting
         if (this._monitor?.inFullscreen && !DockManager.settings.autohideInFullscreen) {
             this._ignoreHover = true;
@@ -831,10 +834,7 @@ const DockedDash = GObject.registerClass({
             return;
         }
 
-        if (Main.overview.visibleTarget)
-            return;
-
-        if (this._menuOpened)
+        if (this._menuOpened || this._dragInProgress)
             return;
 
         const {settings} = DockManager;
@@ -888,7 +888,6 @@ const DockedDash = GObject.registerClass({
         this._ignoreHover = true;
         this._menuOpened = true;
         this.showDock();
-        this.updateDashVisibility();
     }
 
     _onMenuClosed() {
@@ -898,20 +897,13 @@ const DockedDash = GObject.registerClass({
     }
 
     _hoverChanged() {
-        if (this._menuOpened || this._dragInProgress)
+        if (this._ignoreHover || this._menuOpened || this._dragInProgress)
             return;
 
         // When intellihide is enabled, only autohide on hover if a window is overlapping
-        const shouldAutohide = this.autohideEnabled &&
-            (!this.intellihideEnabled || this._intellihide.getOverlapStatus());
-
-        if (shouldAutohide) {
-            if (this._box.hover || Main.overview.visible)
-                this.showDock();
-            else
-                this.hideDock();
-        } else if (!this._ignoreHover && this.autohideEnabled) {
-            if (this._box.hover || Main.overview.visible)
+        if (this.autohideEnabled &&
+            (!this.intellihideEnabled || this._intellihide.getOverlapStatus())) {
+            if (this._box.hover || Main.overview.visible || this.dash.requiresVisibility)
                 this.showDock();
             else
                 this.hideDock();
@@ -920,6 +912,10 @@ const DockedDash = GObject.registerClass({
 
     showDock() {
         if (DockManager.settings.manualhide)
+            return;
+
+        if (!Main.overview.visibleTarget &&
+            this._monitor?.inFullscreen && !DockManager.settings.autohideInFullscreen)
             return;
 
         this._delayedHide = false;

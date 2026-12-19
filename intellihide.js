@@ -2,7 +2,6 @@
 
 import {
     GLib,
-    GObject,
     Meta,
 } from './dependencies/gi.js';
 
@@ -68,6 +67,7 @@ export class Intellihide {
         this._checkOverlapTimeoutId = 0;
 
         this._trackedWindows = new Map();
+        this._pendingIdleIds = new Set();
 
         // Connect global signals
         this._signalsHandler.add([
@@ -125,7 +125,11 @@ export class Intellihide {
     disable() {
         this._isEnabled = false;
 
-        for (const wa of this._trackedWindows.keys())
+        for (const id of this._pendingIdleIds)
+            GLib.source_remove(id);
+        this._pendingIdleIds.clear();
+
+        for (const wa of [...this._trackedWindows.keys()])
             this._removeWindowSignals(wa);
 
         this._trackedWindows.clear();
@@ -134,25 +138,35 @@ export class Intellihide {
             GLib.source_remove(this._checkOverlapTimeoutId);
             this._checkOverlapTimeoutId = 0;
         }
+        this._checkOverlapTimeoutContinue = false;
     }
 
     _windowCreated(display, metaWindow) {
-        if (!metaWindow)
+        if (!this._isEnabled || !metaWindow)
             return;
 
         const wa = metaWindow.get_compositor_private();
         if (wa) {
             this._addWindowSignals(wa);
         } else {
-            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            const idleId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                this._pendingIdleIds.delete(idleId);
                 if (!this._isEnabled)
                     return GLib.SOURCE_REMOVE;
-                const actor = metaWindow.get_compositor_private();
+
+                let actor = null;
+                try {
+                    actor = metaWindow.get_compositor_private();
+                } catch {
+                    return GLib.SOURCE_REMOVE;
+                }
+
                 if (actor)
                     this._addWindowSignals(actor);
                 this._checkOverlap();
                 return GLib.SOURCE_REMOVE;
             });
+            this._pendingIdleIds.add(idleId);
         }
         this._doCheckOverlap();
     }
@@ -165,38 +179,51 @@ export class Intellihide {
             return;
 
         const metaWindow = wa.get_meta_window();
-        const connections = [
-            [wa, 'notify::allocation', () => this._checkOverlap()],
-            [wa, 'destroy', () => this._removeWindowSignals(wa)],
+        const actorSignals = [
+            wa.connect('notify::allocation', () => this._checkOverlap()),
+            wa.connect('destroy', () => this._removeWindowSignals(wa, true)),
         ];
 
+        const metaSignals = [];
         if (metaWindow) {
             const onPropChanged = () => this._checkOverlap();
-            connections.push(
-                [metaWindow, 'notify::maximized-horizontally', onPropChanged],
-                [metaWindow, 'notify::maximized-vertically', onPropChanged],
-                [metaWindow, 'notify::fullscreen', onPropChanged],
-                [metaWindow, 'notify::minimized', onPropChanged],
-                [metaWindow, 'workspace-changed', onPropChanged],
+            metaSignals.push(
+                metaWindow.connect('notify::maximized-horizontally', onPropChanged),
+                metaWindow.connect('notify::maximized-vertically', onPropChanged),
+                metaWindow.connect('notify::fullscreen', onPropChanged),
+                metaWindow.connect('notify::minimized', onPropChanged),
+                metaWindow.connect('workspace-changed', onPropChanged)
             );
         }
 
-        const signalIds = [];
-        connections.forEach(([obj, sig, cb]) => {
-            signalIds.push([obj, obj.connect(sig, cb)]);
-        });
-
-        this._trackedWindows.set(wa, signalIds);
+        this._trackedWindows.set(wa, {actorSignals, metaWindow, metaSignals});
     }
 
-    _removeWindowSignals(wa) {
-        const signalIds = this._trackedWindows.get(wa);
-        if (signalIds) {
-            signalIds.forEach(([obj, id]) => {
-                if (obj && GObject.signal_handler_is_connected(obj, id))
-                    obj.disconnect(id);
+    _removeWindowSignals(wa, actorDestroyed = false) {
+        const entry = this._trackedWindows.get(wa);
+        if (!entry)
+            return;
+
+        this._trackedWindows.delete(wa);
+
+        if (!actorDestroyed) {
+            entry.actorSignals.forEach(id => {
+                try {
+                    wa.disconnect(id);
+                } catch {
+                    // Actor already disposed
+                }
             });
-            this._trackedWindows.delete(wa);
+        }
+
+        if (entry.metaWindow) {
+            entry.metaSignals.forEach(id => {
+                try {
+                    entry.metaWindow.disconnect(id);
+                } catch {
+                    // MetaWindow already disposed
+                }
+            });
         }
     }
 
