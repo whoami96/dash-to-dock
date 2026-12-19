@@ -532,8 +532,7 @@ const DockedDash = GObject.registerClass({
             delete this._marginLater;
         }
 
-        if (this._triggerTimeoutId)
-            GLib.source_remove(this._triggerTimeoutId);
+        this._stopPointerLeaveWatch();
 
         // Remove barrier timeout
         if (this._removeBarrierTimeoutId > 0) {
@@ -845,21 +844,31 @@ const DockedDash = GObject.registerClass({
         } else if (this.intellihideEnabled) {
             if (!this.dash.requiresVisibility && this._intellihide.getOverlapStatus()) {
                 this._ignoreHover = false;
-                // Do not hide if autohide is enabled and mouse is hover
-                if (!this._box.hover || !this.autohideEnabled)
+                this._box.sync_hover();
+                // Do not hide if autohide is enabled and pointer is genuinely over the dock
+                const pointerHover = this._box.hover && this._isPointerInDockArea();
+                if (!pointerHover || !this.autohideEnabled)
                     this._animateOut(settings.animationTime, 0);
+                else
+                    this._startPointerLeaveWatch();
             } else {
                 this._ignoreHover = true;
+                this._stopPointerLeaveWatch();
                 this._removeAnimations();
                 this._animateIn(settings.animationTime, 0);
             }
         } else if (this.autohideEnabled) {
             this._ignoreHover = false;
+            this._box.sync_hover();
 
-            if (this._box.hover || this.dash.requiresVisibility)
+            const pointerHover = this._box.hover && this._isPointerInDockArea();
+            if (pointerHover || this.dash.requiresVisibility) {
                 this._animateIn(settings.animationTime, 0);
-            else
+                if (pointerHover)
+                    this._startPointerLeaveWatch();
+            } else {
                 this._animateOut(settings.animationTime, 0);
+            }
         } else {
             this._animateOut(settings.animationTime, 0);
         }
@@ -881,6 +890,8 @@ const DockedDash = GObject.registerClass({
 
     _onOverviewHidden() {
         this.remove_style_class_name('overview');
+        this._resetPressureBarrier();
+        this._box.sync_hover();
         this.updateDashVisibility();
     }
 
@@ -978,6 +989,9 @@ const DockedDash = GObject.registerClass({
                 if (!this._delayedHide) {
                     this._removeBarrierTimeoutId = GLib.timeout_add(
                         GLib.PRIORITY_DEFAULT, 100, this._removeBarrier.bind(this));
+                    if (this.autohideEnabled && !Main.overview.visible && !this._ignoreHover &&
+                        (!this.intellihideEnabled || this._intellihide.getOverlapStatus()))
+                        this._startPointerLeaveWatch();
                 } else {
                     this.hideDock();
                 }
@@ -986,8 +1000,18 @@ const DockedDash = GObject.registerClass({
     }
 
     _animateOut(time, delay) {
-        if (this.dockState === State.HIDDEN && this._slider.slideX === 0)
+        this._stopPointerLeaveWatch();
+
+        if (this._removeBarrierTimeoutId > 0) {
+            GLib.source_remove(this._removeBarrierTimeoutId);
+            this._removeBarrierTimeoutId = 0;
+        }
+
+        if (this.dockState === State.HIDDEN && this._slider.slideX === 0) {
+            if (!this._barrier)
+                this._updateBarrier();
             return;
+        }
 
         this.dockState = State.HIDING;
 
@@ -1160,11 +1184,94 @@ const DockedDash = GObject.registerClass({
                 pressureThreshold, settings.showDelay * 1000,
                 Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW);
             this._pressureBarrier.connectObject('trigger', () => {
-                if (!settings.autohideInFullscreen && this._monitor.inFullscreen)
+                if (!settings.autohideInFullscreen && this._monitor.inFullscreen) {
+                    this._resetPressureBarrier();
                     return;
+                }
                 this._onPressureSensed();
             }, this);
         }
+    }
+
+    _resetPressureBarrier() {
+        if (this._pressureBarrier) {
+            this._pressureBarrier._reset();
+            this._pressureBarrier._isTriggered = false;
+        }
+    }
+
+    _isPointerInDockArea() {
+        if (!this._staticBox || !this._monitor)
+            return false;
+
+        const [x, y] = global.get_pointer();
+        const edgeMargin = 24;
+        const depthMargin = 8;
+
+        switch (this._position) {
+        case St.Side.LEFT:
+            return x <= this._staticBox.x2 + depthMargin &&
+                x >= this._monitor.x &&
+                y >= this._staticBox.y1 - edgeMargin &&
+                y <= this._staticBox.y2 + edgeMargin;
+        case St.Side.RIGHT:
+            return x >= this._staticBox.x1 - depthMargin &&
+                x <= this._monitor.x + this._monitor.width &&
+                y >= this._staticBox.y1 - edgeMargin &&
+                y <= this._staticBox.y2 + edgeMargin;
+        case St.Side.TOP:
+            return x >= this._staticBox.x1 - edgeMargin &&
+                x <= this._staticBox.x2 + edgeMargin &&
+                y <= this._staticBox.y2 + depthMargin &&
+                y >= this._monitor.y;
+        case St.Side.BOTTOM:
+            return x >= this._staticBox.x1 - edgeMargin &&
+                x <= this._staticBox.x2 + edgeMargin &&
+                y >= this._staticBox.y1 - depthMargin &&
+                y <= this._monitor.y + this._monitor.height;
+        default:
+            return false;
+        }
+    }
+
+    _stopPointerLeaveWatch() {
+        if (this._triggerTimeoutId) {
+            GLib.source_remove(this._triggerTimeoutId);
+            this._triggerTimeoutId = 0;
+        }
+    }
+
+    _startPointerLeaveWatch() {
+        this._stopPointerLeaveWatch();
+
+        // In case the pointer leaves the dock area without firing a Clutter
+        // leave-event (e.g. fast motion to a Wayland client or before hovering),
+        // periodically check pointer coordinates while the dock is visible.
+        this._triggerTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+            if (this.dockState === State.HIDDEN || this.dockState === State.HIDING ||
+                Main.overview.visible || !this.autohideEnabled ||
+                (this.intellihideEnabled && !this._intellihide.getOverlapStatus())) {
+                this._triggerTimeoutId = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+
+            if (this._menuOpened || this._dragInProgress || this.dash.requiresVisibility)
+                return GLib.SOURCE_CONTINUE;
+
+            if (this._isPointerInDockArea())
+                return GLib.SOURCE_CONTINUE;
+
+            this._triggerTimeoutId = 0;
+            this._box.sync_hover();
+
+            if (!this._ignoreHover) {
+                if (this._box.hover)
+                    this.hideDock();
+                else
+                    this._hoverChanged();
+            }
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     /**
@@ -1172,59 +1279,12 @@ const DockedDash = GObject.registerClass({
      */
     _onPressureSensed() {
         if (Main.overview.visibleTarget ||
-            Main.modalCount > (Main.overview.visible ? 1 : 0))
+            Main.modalCount > (Main.overview.visible ? 1 : 0)) {
+            this._resetPressureBarrier();
             return;
+        }
 
-        if (this._triggerTimeoutId)
-            GLib.source_remove(this._triggerTimeoutId);
-
-        // In case the mouse move away from the dock area before hovering it,
-        // in such case the leave event would never be triggered and the dock
-        // would stay visible forever.
-        this._triggerTimeoutId =  GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
-            const [x, y, mods_] = global.get_pointer();
-            let shouldHide = true;
-            switch (this._position) {
-            case St.Side.LEFT:
-                if (x <= this._staticBox.x2 &&
-                    x >= this._monitor.x &&
-                    y >= this._monitor.y &&
-                    y <= this._monitor.y + this._monitor.height)
-                    shouldHide = false;
-
-                break;
-            case St.Side.RIGHT:
-                if (x >= this._staticBox.x1 &&
-                    x <= this._monitor.x + this._monitor.width &&
-                    y >= this._monitor.y &&
-                    y <= this._monitor.y + this._monitor.height)
-                    shouldHide = false;
-
-                break;
-            case St.Side.TOP:
-                if (x >= this._monitor.x &&
-                    x <= this._monitor.x + this._monitor.width &&
-                    y <= this._staticBox.y2 &&
-                    y >= this._monitor.y)
-                    shouldHide = false;
-
-                break;
-            case St.Side.BOTTOM:
-                if (x >= this._monitor.x &&
-                    x <= this._monitor.x + this._monitor.width &&
-                    y >= this._staticBox.y1 &&
-                    y <= this._monitor.y + this._monitor.height)
-                    shouldHide = false;
-            }
-            if (shouldHide) {
-                this._triggerTimeoutId = 0;
-                this._hoverChanged();
-                return GLib.SOURCE_REMOVE;
-            } else {
-                return GLib.SOURCE_CONTINUE;
-            }
-        });
-
+        this._startPointerLeaveWatch();
         this.showDock();
     }
 
@@ -1258,10 +1318,7 @@ const DockedDash = GObject.registerClass({
         // Manually reset pressure barrier
         // This is necessary because we remove the pressure barrier when it is
         // triggered to show the dock
-        if (this._pressureBarrier) {
-            this._pressureBarrier._reset();
-            this._pressureBarrier._isTriggered = false;
-        }
+        this._resetPressureBarrier();
 
         // Create new barrier
         // The barrier extends to the whole workarea, minus 1 px to avoid
@@ -1328,7 +1385,10 @@ const DockedDash = GObject.registerClass({
             // (like moving th panel at the bottom)
             global.display,
             'workareas-changed',
-            () => this._resetPosition(),
+            () => {
+                this._resetPosition();
+                this._updateBarrier();
+            },
         ], [
             global.display,
             'in-fullscreen-changed',
